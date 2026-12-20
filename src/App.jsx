@@ -1,265 +1,384 @@
 import { useEffect, useMemo, useState } from "react";
+import {
+  buildManifestCsv,
+  enqueueMutation,
+  flushOutbox,
+  loadOutbox,
+  makeIdempotencyKey,
+  redactPublicDonor,
+} from "./syncQueue";
 import "./App.css";
 
-const STORAGE_KEY = "blanket_run_entries_v1";
-const API_BASE = (import.meta.env.VITE_API_URL || "").trim().replace(/\/+$/, "");
-const USE_LOCAL_ONLY =
-  !API_BASE || API_BASE.includes("localhost:3000") || API_BASE.includes("localhost:5173");
+const DROPS_KEY = "winter_blanket_drops_v1";
 
-const URGENCY_ORDER = {
+const URGENCY_RANK = {
   urgent: 0,
   high: 1,
   normal: 2,
 };
 
-const INITIAL_ENTRIES = [
+const SAMPLE_DROPS = [
   {
-    id: "entry-101",
-    donor: "Rohan K.",
-    locality: "College Rd, opp. Dongare Hostel",
-    count: 12,
+    id: "drop-sample-01",
+    idempotencyKey: "sample-01",
+    locality: "FC Road Bus Stop",
+    count: 14,
     urgency: "urgent",
-    pickedUp: false,
-    note: "Call before 9 PM; heavy woolens in 2 gunny bags",
-    createdAt: "2026-12-20T17:35:00.000Z",
+    status: "open",
+    donor: "Aarav (9822011223)",
+    notes: "Packed in 2 waterproof sacks near the main shelter.",
+    createdAt: new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString(),
   },
   {
-    id: "entry-102",
-    donor: "St. Andrew's Youth Group",
-    locality: "Gangapur Rd, Stack Stop",
+    id: "drop-sample-02",
+    idempotencyKey: "sample-02",
+    locality: "Shivajinagar Metro Gate 2",
     count: 8,
     urgency: "high",
-    pickedUp: false,
-    note: "Watchman has keys to porch",
-    createdAt: "2026-12-20T16:15:00.000Z",
+    status: "open",
+    donor: "Neha Kulkarni",
+    notes: "Warm fleece blankets ready for night pickup.",
+    createdAt: new Date(Date.now() - 75 * 60 * 1000).toISOString(),
   },
   {
-    id: "entry-103",
-    donor: "Siddharth J.",
-    locality: "CBS Bus Stand",
-    count: 20,
+    id: "drop-sample-03",
+    idempotencyKey: "sample-03",
+    locality: "Kothrud Depot Lane",
+    count: 10,
     urgency: "normal",
-    pickedUp: true,
-    note: "Cleared by evening van",
-    createdAt: "2026-12-20T14:00:00.000Z",
+    status: "pickedUp",
+    donor: "Anonymous",
+    notes: "Collected by Van 1.",
+    createdAt: new Date(Date.now() - 5 * 60 * 60 * 1000).toISOString(),
   },
 ];
 
-function readStoredEntries() {
+function loadInitialDrops() {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return INITIAL_ENTRIES;
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) && parsed.length > 0 ? parsed : INITIAL_ENTRIES;
+    const raw = localStorage.getItem(DROPS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed;
+    }
   } catch {
-    return INITIAL_ENTRIES;
+    // ignore storage read error and fall back to sample seed
   }
+  return SAMPLE_DROPS;
 }
 
-function formatTime(iso) {
-  if (!iso) return "";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "";
-  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+function getWaitHours(createdAt) {
+  const ts = Date.parse(createdAt || "");
+  if (Number.isNaN(ts)) return 0;
+  return Math.max(0, (Date.now() - ts) / (1000 * 60 * 60));
+}
+
+function formatWaitLabel(hours) {
+  if (hours < 1) return `${Math.max(1, Math.round(hours * 60))}m waiting`;
+  return `${Math.floor(hours)}h ${Math.round((hours % 1) * 60)}m waiting`;
 }
 
 export default function App() {
-  const [entries, setEntries] = useState(readStoredEntries);
-  const [donor, setDonor] = useState("");
+  const apiBaseUrl = (import.meta.env.VITE_API_URL || "").trim().replace(/\/+$/, "");
+
+  const [drops, setDrops] = useState(loadInitialDrops);
+  const [tab, setTab] = useState("open");
+  const [search, setSearch] = useState("");
+  const [pendingCount, setPendingCount] = useState(() => loadOutbox().length);
+  const [syncMessage, setSyncMessage] = useState("");
+  const [error, setError] = useState("");
+
+  // Form state
   const [locality, setLocality] = useState("");
   const [count, setCount] = useState("5");
   const [urgency, setUrgency] = useState("urgent");
-  const [note, setNote] = useState("");
-
-  const [query, setQuery] = useState("");
-  const [filter, setFilter] = useState("open");
-  const [statusNote, setStatusNote] = useState(
-    USE_LOCAL_ONLY ? "Offline cache (localStorage)" : "API configured"
-  );
-  const [busyId, setBusyId] = useState(null);
+  const [donor, setDonor] = useState("");
+  const [notes, setNotes] = useState("");
 
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(entries));
+      localStorage.setItem(DROPS_KEY, JSON.stringify(drops));
     } catch {
-      // Ignore storage quota errors
+      // ignore storage quota errors
     }
-  }, [entries]);
+  }, [drops]);
 
   useEffect(() => {
-    if (USE_LOCAL_ONLY) return;
+    if (!apiBaseUrl) return;
     let active = true;
-
-    fetch(`${API_BASE}/drops`)
-      .then((res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return res.json();
-      })
-      .then((payload) => {
-        const list = Array.isArray(payload) ? payload : payload?.items;
-        if (active && Array.isArray(list)) {
-          setEntries(list);
-          setStatusNote("Synced with DynamoDB");
+    fetch(`${apiBaseUrl}/drops`)
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error("API unavailable"))))
+      .then((data) => {
+        if (active && Array.isArray(data.drops)) {
+          setDrops(data.drops);
+          setSyncMessage("Connected to live AWS Lambda API.");
         }
       })
       .catch(() => {
-        if (active) setStatusNote("API unreachable — using local cache");
+        if (active) {
+          setSyncMessage("Live API unreachable — continuing in local fallback mode.");
+        }
       });
-
     return () => {
       active = false;
     };
-  }, []);
+  }, [apiBaseUrl]);
 
-  const totals = useMemo(() => {
-    let openDrops = 0;
-    let urgentDrops = 0;
-    let blankets = 0;
-
-    for (const item of entries) {
-      blankets += Number(item.count) || 0;
-      if (!item.pickedUp) {
-        openDrops += 1;
-        if (item.urgency === "urgent") urgentDrops += 1;
-      }
-    }
-    return { openDrops, urgentDrops, blankets };
-  }, [entries]);
-
-  const filteredEntries = useMemo(() => {
-    const needle = query.trim().toLowerCase();
-
-    return entries
-      .filter((item) => {
-        if (filter === "open" && item.pickedUp) return false;
-        if (filter === "done" && !item.pickedUp) return false;
-        if (!needle) return true;
+  const filteredDrops = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return [...drops]
+      .filter((d) => {
+        if (tab === "open") return d.status !== "pickedUp";
+        if (tab === "pickedUp") return d.status === "pickedUp";
+        return true;
+      })
+      .filter((d) => {
+        if (!q) return true;
         return (
-          (item.locality || "").toLowerCase().includes(needle) ||
-          (item.donor || "").toLowerCase().includes(needle) ||
-          (item.note || "").toLowerCase().includes(needle)
+          String(d.locality || "").toLowerCase().includes(q) ||
+          String(d.donor || "").toLowerCase().includes(q) ||
+          String(d.notes || "").toLowerCase().includes(q)
         );
       })
       .sort((a, b) => {
-        if (a.pickedUp !== b.pickedUp) return a.pickedUp ? 1 : -1;
-        const ua = URGENCY_ORDER[a.urgency] ?? 9;
-        const ub = URGENCY_ORDER[b.urgency] ?? 9;
-        if (ua !== ub) return ua - ub;
-        return new Date(b.createdAt || 0) - new Date(a.createdAt || 0);
+        const rankDiff = (URGENCY_RANK[a.urgency] ?? 9) - (URGENCY_RANK[b.urgency] ?? 9);
+        if (rankDiff !== 0) return rankDiff;
+        return String(b.createdAt || "").localeCompare(String(a.createdAt || ""));
       });
-  }, [entries, filter, query]);
+  }, [drops, tab, search]);
 
-  async function onSubmit(e) {
+  const openCount = useMemo(
+    () => drops.filter((d) => d.status !== "pickedUp").length,
+    [drops]
+  );
+  const pickedCount = drops.length - openCount;
+  const totalOpenBlankets = useMemo(
+    () =>
+      drops
+        .filter((d) => d.status !== "pickedUp")
+        .reduce((sum, d) => sum + (Number(d.count) || 0), 0),
+    [drops]
+  );
+
+  async function handleCreateDrop(e) {
     e.preventDefault();
-    const cleanLocality = locality.trim();
-    if (!cleanLocality) return;
+    setError("");
 
-    const record = {
-      id: `entry-${Date.now()}`,
-      donor: donor.trim() || "Walk-in donor",
-      locality: cleanLocality,
-      count: Math.max(1, Number(count) || 1),
+    const trimmedLocality = locality.trim();
+    const numericCount = Number(count);
+    if (!trimmedLocality) {
+      setError("Please enter a locality or landmark.");
+      return;
+    }
+    if (!Number.isInteger(numericCount) || numericCount <= 0 || numericCount > 10000) {
+      setError("Blanket count must be a whole number between 1 and 10,000.");
+      return;
+    }
+
+    const idempotencyKey = makeIdempotencyKey();
+    const now = new Date().toISOString();
+    const newDrop = {
+      id: `drop-${idempotencyKey.slice(0, 12)}`,
+      idempotencyKey,
+      locality: trimmedLocality,
+      count: numericCount,
       urgency,
-      pickedUp: false,
-      note: note.trim(),
-      createdAt: new Date().toISOString(),
+      status: "open",
+      donor: donor.trim() || "Anonymous",
+      notes: notes.trim(),
+      createdAt: now,
+      updatedAt: now,
     };
 
-    setEntries((prev) => [record, ...prev]);
-    setDonor("");
+    // Optimistic update
+    setDrops((prev) => [newDrop, ...prev]);
     setLocality("");
     setCount("5");
     setUrgency("urgent");
-    setNote("");
+    setDonor("");
+    setNotes("");
 
-    if (!USE_LOCAL_ONLY) {
-      try {
-        await fetch(`${API_BASE}/drops`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(record),
-        });
-        setStatusNote("Saved to DynamoDB");
-      } catch {
-        setStatusNote("Saved locally (POST failed)");
-      }
+    if (!apiBaseUrl) {
+      const queue = enqueueMutation({
+        method: "POST",
+        dropId: newDrop.id,
+        idempotencyKey,
+        payload: newDrop,
+      });
+      setPendingCount(queue.length);
+      return;
+    }
+
+    try {
+      const res = await fetch(`${apiBaseUrl}/drops`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Idempotency-Key": idempotencyKey,
+        },
+        body: JSON.stringify(newDrop),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    } catch {
+      const queue = enqueueMutation({
+        method: "POST",
+        dropId: newDrop.id,
+        idempotencyKey,
+        payload: newDrop,
+      });
+      setPendingCount(queue.length);
+      setSyncMessage("Saved locally and queued for sync.");
     }
   }
 
-  async function onTogglePickedUp(item) {
-    const nextPicked = !item.pickedUp;
-    setBusyId(item.id);
-    setEntries((prev) =>
-      prev.map((row) => (row.id === item.id ? { ...row, pickedUp: nextPicked } : row))
+  async function handleToggleStatus(drop) {
+    const nextStatus = drop.status === "pickedUp" ? "open" : "pickedUp";
+    const now = new Date().toISOString();
+
+    setDrops((prev) =>
+      prev.map((d) =>
+        d.id === drop.id ? { ...d, status: nextStatus, updatedAt: now } : d
+      )
     );
 
-    if (!USE_LOCAL_ONLY) {
-      try {
-        await fetch(`${API_BASE}/drops/${encodeURIComponent(item.id)}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ pickedUp: nextPicked }),
-        });
-      } catch {
-        setStatusNote("Updated locally (PATCH failed)");
-      }
+    if (!apiBaseUrl) {
+      const queue = enqueueMutation({
+        method: "PATCH",
+        dropId: drop.id,
+        payload: { status: nextStatus },
+      });
+      setPendingCount(queue.length);
+      return;
     }
-    setBusyId(null);
+
+    try {
+      const res = await fetch(`${apiBaseUrl}/drops/${encodeURIComponent(drop.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    } catch {
+      const queue = enqueueMutation({
+        method: "PATCH",
+        dropId: drop.id,
+        payload: { status: nextStatus },
+      });
+      setPendingCount(queue.length);
+      setSyncMessage("Status update queued locally.");
+    }
   }
 
-  async function onDelete(id) {
-    setBusyId(id);
-    setEntries((prev) => prev.filter((row) => row.id !== id));
+  async function handleDeleteDrop(dropId) {
+    setDrops((prev) => prev.filter((d) => d.id !== dropId));
 
-    if (!USE_LOCAL_ONLY) {
-      try {
-        await fetch(`${API_BASE}/drops/${encodeURIComponent(id)}`, { method: "DELETE" });
-      } catch {
-        setStatusNote("Deleted locally (DELETE failed)");
-      }
+    if (!apiBaseUrl) {
+      const queue = enqueueMutation({
+        method: "DELETE",
+        dropId,
+      });
+      setPendingCount(queue.length);
+      return;
     }
-    setBusyId(null);
+
+    try {
+      const res = await fetch(`${apiBaseUrl}/drops/${encodeURIComponent(dropId)}`, {
+        method: "DELETE",
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    } catch {
+      const queue = enqueueMutation({
+        method: "DELETE",
+        dropId,
+      });
+      setPendingCount(queue.length);
+      setSyncMessage("Delete queued locally.");
+    }
+  }
+
+  async function handleRetrySync() {
+    if (!apiBaseUrl) {
+      setSyncMessage(
+        "Live AWS endpoint not connected yet; mutations remain safely queued in localStorage."
+      );
+      return;
+    }
+    const result = await flushOutbox(apiBaseUrl);
+    setPendingCount(result.remaining);
+    setSyncMessage(`Synced ${result.synced} change(s); ${result.remaining} pending.`);
+  }
+
+  function handleExportCsv() {
+    const csv = buildManifestCsv(drops);
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `winter-blanket-manifest-${new Date().toISOString().slice(0, 10)}.csv`;
+    link.click();
+    URL.revokeObjectURL(url);
+  }
+
+  function handleResetSample() {
+    setDrops(SAMPLE_DROPS);
+    setTab("open");
+    setSearch("");
+    setSyncMessage("Sample seed restored (localStorage fallback).");
   }
 
   return (
-    <div className="page">
-      <header className="topbar">
+    <div className="app-shell">
+      <header className="top-bar">
         <div>
-          <span className="region-tag">Nashik · ap-south-1</span>
-          <h1>Blanket Run</h1>
+          <h1>Winter Blanket Run</h1>
+          <p className="subtitle">
+            Urgency-first dispatch board for winter night drives ·{" "}
+            <strong>{openCount}</strong> open ({totalOpenBlankets} blankets)
+          </p>
         </div>
-        <div className="meta-strip">
-          <span>{totals.openDrops} open</span>
-          <span className="dot" aria-hidden="true">·</span>
-          <span>{totals.urgentDrops} urgent</span>
-          <span className="dot" aria-hidden="true">·</span>
-          <span>{totals.blankets} blankets</span>
-          <span className="mode-chip">{statusNote}</span>
+
+        <div className="header-actions">
+          <span
+            className={`sync-pill ${apiBaseUrl ? "sync-live" : "sync-fallback"}`}
+          >
+            {apiBaseUrl
+              ? `LIVE API · ${pendingCount} pending`
+              : `LOCAL FALLBACK · ${pendingCount} pending`}
+          </span>
+          <button type="button" onClick={handleRetrySync}>
+            Retry Sync
+          </button>
+          <button type="button" onClick={handleExportCsv}>
+            Export CSV Manifest
+          </button>
+          <button type="button" className="btn-ghost" onClick={handleResetSample}>
+            Reset Sample
+          </button>
         </div>
       </header>
 
-      <main className="grid">
-        <aside className="card form-card">
-          <h2>Log a drop</h2>
-          <form onSubmit={onSubmit} className="stack">
+      {syncMessage && <div className="sync-banner">{syncMessage}</div>}
+
+      <main className="layout-grid">
+        <section className="card form-card">
+          <h2>Log a Blanket Drop</h2>
+          <form onSubmit={handleCreateDrop} className="drop-form">
             <label>
-              Locality / landmark
+              Locality / Landmark *
               <input
                 type="text"
-                required
-                placeholder="e.g. Shalimar Chowk, near gate"
+                placeholder="e.g., FC Road Bus Stop"
                 value={locality}
                 onChange={(e) => setLocality(e.target.value)}
               />
             </label>
 
-            <div className="two-col">
+            <div className="row-two">
               <label>
-                Blankets
+                Blankets *
                 <input
                   type="number"
                   min="1"
-                  max="500"
+                  max="10000"
                   value={count}
                   onChange={(e) => setCount(e.target.value)}
                 />
@@ -267,7 +386,10 @@ export default function App() {
 
               <label>
                 Urgency
-                <select value={urgency} onChange={(e) => setUrgency(e.target.value)}>
+                <select
+                  value={urgency}
+                  onChange={(e) => setUrgency(e.target.value)}
+                >
                   <option value="urgent">Urgent</option>
                   <option value="high">High</option>
                   <option value="normal">Normal</option>
@@ -276,7 +398,7 @@ export default function App() {
             </div>
 
             <label>
-              Donor / team
+              Donor Name (masked in public CSV)
               <input
                 type="text"
                 placeholder="Optional"
@@ -286,100 +408,121 @@ export default function App() {
             </label>
 
             <label>
-              Pickup note
-              <input
-                type="text"
-                placeholder="Bag count, timing, contact hint"
-                value={note}
-                onChange={(e) => setNote(e.target.value)}
+              Pickup Notes
+              <textarea
+                rows={2}
+                placeholder="Landmark, bag count, or access note"
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
               />
             </label>
 
-            <button type="submit" className="btn-submit">
-              Add to log
+            {error && <p className="form-error">{error}</p>}
+
+            <button type="submit" className="btn-primary">
+              Add to Dispatch Queue
             </button>
           </form>
-        </aside>
+        </section>
 
-        <section className="card feed-card">
-          <div className="feed-controls">
-            <div className="search-box">
-              <input
-                type="search"
-                placeholder="Filter by area, donor, or note..."
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                aria-label="Filter drops"
-              />
-              {query && (
-                <button type="button" className="link-btn" onClick={() => setQuery("")}>
-                  Reset
-                </button>
-              )}
+        <section className="card queue-card">
+          <div className="queue-toolbar">
+            <div className="tabs">
+              <button
+                type="button"
+                className={tab === "open" ? "active" : ""}
+                onClick={() => setTab("open")}
+              >
+                Open ({openCount})
+              </button>
+              <button
+                type="button"
+                className={tab === "pickedUp" ? "active" : ""}
+                onClick={() => setTab("pickedUp")}
+              >
+                Picked up ({pickedCount})
+              </button>
+              <button
+                type="button"
+                className={tab === "all" ? "active" : ""}
+                onClick={() => setTab("all")}
+              >
+                All ({drops.length})
+              </button>
             </div>
 
-            <div className="tabs" role="tablist" aria-label="Show drops">
-              {[
-                ["open", "Open"],
-                ["done", "Picked up"],
-                ["all", "All"],
-              ].map(([key, label]) => (
-                <button
-                  key={key}
-                  type="button"
-                  role="tab"
-                  aria-selected={filter === key}
-                  className={filter === key ? "tab active" : "tab"}
-                  onClick={() => setFilter(key)}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
+            <input
+              type="search"
+              className="search-input"
+              placeholder="Search locality, donor, or notes..."
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
           </div>
 
-          {filteredEntries.length === 0 ? (
-            <p className="empty">Nothing matches that filter.</p>
+          {filteredDrops.length === 0 ? (
+            <p className="empty-state">No drops match this filter.</p>
           ) : (
-            <ul className="rows">
-              {filteredEntries.map((item) => (
-                <li
-                  key={item.id}
-                  className={`row ${item.pickedUp ? "is-done" : ""} u-${item.urgency}`}
-                >
-                  <div className="row-main">
-                    <div className="row-head">
-                      <span className={`tag tag-${item.urgency}`}>{item.urgency}</span>
-                      <strong>{item.locality}</strong>
-                      <span className="qty">{item.count} pcs</span>
-                    </div>
-                    <p className="row-sub">
-                      {item.donor}
-                      {item.note ? ` — ${item.note}` : ""}
-                      {item.createdAt ? ` · ${formatTime(item.createdAt)}` : ""}
-                    </p>
-                  </div>
+            <ul className="drop-list">
+              {filteredDrops.map((drop) => {
+                const waitHours = getWaitHours(drop.createdAt);
+                const slaBreached =
+                  drop.status !== "pickedUp" &&
+                  drop.urgency === "urgent" &&
+                  waitHours >= 2;
 
-                  <div className="row-actions">
-                    <button
-                      type="button"
-                      className="btn-action"
-                      disabled={busyId === item.id}
-                      onClick={() => onTogglePickedUp(item)}
-                    >
-                      {item.pickedUp ? "Reopen" : "Picked up"}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-remove"
-                      disabled={busyId === item.id}
-                      onClick={() => onDelete(item.id)}
-                    >
-                      Delete
-                    </button>
-                  </div>
-                </li>
-              ))}
+                return (
+                  <li
+                    key={drop.id}
+                    className={`drop-item ${
+                      drop.status === "pickedUp" ? "is-picked" : ""
+                    }`}
+                  >
+                    <div className="drop-main">
+                      <div className="drop-badges">
+                        <span className={`badge badge-${drop.urgency}`}>
+                          {drop.urgency}
+                        </span>
+                        <span className="badge badge-count">
+                          {drop.count} blankets
+                        </span>
+                        {slaBreached && (
+                          <span className="badge badge-sla">
+                            SLA &gt; 2h · Priority
+                          </span>
+                        )}
+                        {drop.status !== "pickedUp" && (
+                          <span className="wait-time">
+                            {formatWaitLabel(waitHours)}
+                          </span>
+                        )}
+                      </div>
+
+                      <h3>{drop.locality}</h3>
+                      <p className="donor-line">
+                        Donor: {redactPublicDonor(drop.donor)}
+                      </p>
+                      {drop.notes && <p className="notes-line">{drop.notes}</p>}
+                    </div>
+
+                    <div className="drop-actions">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleStatus(drop)}
+                      >
+                        {drop.status === "pickedUp" ? "Reopen" : "Mark picked up"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-danger"
+                        onClick={() => handleDeleteDrop(drop.id)}
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  </li>
+                );
+              })}
             </ul>
           )}
         </section>
