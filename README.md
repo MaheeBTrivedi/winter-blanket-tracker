@@ -45,4 +45,4 @@ Current status: Code and docs are ready in Git; live DynamoDB/Amplify activation
 
 ## AI Attribution
 
-AI assistants were used for initial UI drafting, styling iterations, Lambda boilerplate, and copy editing; all changes were reviewed manually in VS Code.
+AI coding tools used during development: GitHub Copilot and Gemini (for initial UI drafting, styling iterations, Lambda boilerplate, and copy editing). All code and documentation were reviewed and tested manually in VS Code.
